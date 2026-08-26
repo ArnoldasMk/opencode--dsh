@@ -1,0 +1,55 @@
+{
+  "name": "@pananfly/dsh-opencode-acp",
+  "version": "0.1.0",
+  "description": "DSH LLM adapter that routes a simulated opencode-acp provider through the opencode CLI's ACP server (persistent process, streamed thinking, effort levels)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "dist/**",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "author": "pananfly",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pananfly/dsh-opencode-acp.git"
+  },
+  "homepage": "https://github.com/pananfly/dsh-opencode-acp#readme",
+  "bugs": {
+    "url": "https://github.com/pananfly/dsh-opencode-acp/issues"
+  },
+  "keywords": ["dsh", "opencode", "acp", "adapter", "cordis", "llm"],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "dev": "tsdown --watch",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "pnpm build && pnpm typecheck"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsdown": "^0.14.0",
+    "typescript": "^5.7.0"
+  }
+}

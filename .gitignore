@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.pnpm-store/
+.DS_Store
+*.log
+.env
+coverage/
+.turbo/
+.cache/
+.idea/
+.vscode/
+*.tsbuildinfo

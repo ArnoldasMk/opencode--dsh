@@ -1,0 +1,417 @@
+import { AcpConnection, type AcpNotification } from "./acp.js";
+import type { OpencodeModelInfo } from "./models.js";
+
+/**
+ * Duck-typed DSH LlmAdapter over the opencode ACP daemon.
+ *
+ * One DSH session maps to one persistent ACP session; incremental turns send
+ * only new messages. ACP `agent_thought_chunk` events map to harness
+ * reasoning blocks and `agent_message_chunk` to text blocks, so thinking
+ * streams in the UI instead of arriving as a final result only.
+ */
+
+export const PROVIDER_ID = "opencode-acp";
+
+/** Open-block chunk protocol: the harness BlockAssembler closes open blocks at finish. */
+export type StreamChunk =
+  | { type: "block-start"; index: number; blockType: "reasoning" | "text" }
+  | { type: "text-delta"; index: number; text: string }
+  | { type: "reasoning-delta"; index: number; text: string }
+  | { type: "usage"; usage: { inputTokens: number; outputTokens: number } };
+
+const REASONING_INDEX = 0;
+const TEXT_INDEX = 1;
+
+/** Max concurrently retained named sessions before LRU eviction kicks in. */
+const MAX_SESSIONS = 32;
+/** session/prompt can legitimately run for minutes; everything else uses the ACP default. */
+const PROMPT_TIMEOUT_MS = 600_000;
+
+interface SessionMapping {
+  acpSessionId: string;
+  /** number of harness history messages already reflected in the ACP session */
+  sentCount: number;
+  /** last stream() hit, used by LRU eviction */
+  lastUsed: number;
+}
+
+interface SessionTurn {
+  chunks: StreamChunk[];
+  updatesDone: boolean;
+  error: Error | null;
+  finished: boolean;
+  /** block indexes already announced via block-start */
+  openBlocks: Set<number>;
+  /** condition-variable waiters woken whenever chunks arrive or the turn settles */
+  waiters: Array<() => void>;
+}
+
+function wake(turn: SessionTurn): void {
+  for (const w of turn.waiters.splice(0)) w();
+}
+
+function failure(message: string, code: string): Error {
+  return Object.assign(new Error(message), { code });
+}
+
+export class OpencodeAcpAdapter {
+  daemon: AcpConnection;
+  catalog: () => OpencodeModelInfo[];
+  cwd: () => string;
+  log: (level: "info" | "warn" | "error", msg: string) => void;
+
+  private sessions = new Map<string, SessionMapping>();
+  private turns = new Map<string, SessionTurn>();
+  /** sessionKeys with a stream() currently running; enforces one turn per conversation */
+  private inflight = new Set<string>();
+  private offExit: () => void;
+
+  constructor(opts: {
+    daemon: AcpConnection;
+    catalog: () => OpencodeModelInfo[];
+    cwd: () => string;
+    log: (level: "info" | "warn" | "error", msg: string) => void;
+  }) {
+    this.daemon = opts.daemon;
+    this.catalog = opts.catalog;
+    this.cwd = opts.cwd;
+    this.log = opts.log;
+    opts.daemon.onNotifications((n) => this.onNotification(n));
+    this.offExit = opts.daemon.onExit(() => {
+      // every mapping is stale once the daemon dies; next call recreates + replays
+      this.sessions.clear();
+      for (const [, turn] of this.turns) {
+        turn.error ??= new Error("opencode acp daemon exited mid-turn");
+        this.settleTurn(turn);
+      }
+    });
+  }
+
+  dispose(): void {
+    this.offExit();
+    this.sessions.clear();
+    this.turns.clear();
+  }
+
+  providerInfo() {
+    return { id: PROVIDER_ID, name: "OpenCode CLI (ACP)" };
+  }
+
+  /** Optional harness hook: use default retry policy. */
+  providerRetryPolicy() {
+    return undefined;
+  }
+
+  listModels() {
+    return this.catalog().map((m) => ({
+      provider: PROVIDER_ID,
+      id: m.id,
+      name: m.name,
+      inputModalities: ["text"],
+    }));
+  }
+
+  async resolveModel(_provider: string, model: string) {
+    const entry = this.catalog().find((m) => m.id === model);
+    if (!entry) throw failure(`opencode-acp: unknown model "${model}" (run /opencode-refresh after installing new models)`, "UNKNOWN_MODEL");
+    const efforts = entry.reasoning ? entry.variants : [];
+    return {
+      provider: PROVIDER_ID,
+      id: model,
+      name: entry.name,
+      inputModalities: ["text"],
+      ...(entry.contextWindow !== undefined ? { context: { contextWindow: entry.contextWindow } } : {}),
+      ...(entry.maxOutputTokens !== undefined ? { defaultMaxTokens: entry.maxOutputTokens } : {}),
+      ...(efforts.length > 0 ? {
+        reasoning: {
+          efforts: efforts.map((v) => ({ id: v, name: capitalize(v) })),
+        },
+      } : {}),
+    };
+  }
+
+  async *stream(options: any): AsyncGenerator<StreamChunk> {
+    const messages: any[] = options.messages ?? [];
+    if (messages.length === 0) throw failure("opencode-acp: empty conversation", "INVALID_REQUEST");
+    const modelId: string = options.model;
+    const effort: string | undefined = options.reasoningEffort;
+    const signal: AbortSignal | undefined = options.signal;
+
+    await this.daemon.ensure();
+    const catalogEntry = this.catalog().find((m) => m.id === modelId);
+    if (!catalogEntry) throw failure(`opencode-acp: unknown model "${modelId}"`, "UNKNOWN_MODEL");
+
+    const explicitSession = options.sessionId !== undefined;
+    const sessionKey = explicitSession ? String(options.sessionId) : `anon-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    if (this.inflight.has(sessionKey)) {
+      throw failure("opencode-acp: previous turn on this conversation is still streaming", "TURN_IN_PROGRESS");
+    }
+    this.inflight.add(sessionKey);
+    try {
+      let mapping = this.sessions.get(sessionKey);
+
+      // Rebuild when the mapping is gone or history shrank/changed shape (regenerate/edit).
+      if (!mapping || messages.length <= mapping.sentCount) {
+        if (mapping) await this.closeSession(mapping.acpSessionId);
+        const acpSessionId = await this.createSession(modelId, catalogEntry, effort, signal);
+        mapping = { acpSessionId, sentCount: messages.length, lastUsed: Date.now() };
+        this.sessions.set(sessionKey, mapping);
+        try {
+          yield* this.pump(acpSessionId, flattenAll(options.system, messages), signal);
+        } finally {
+          // Anonymous mappings can never be hit again: release the daemon-side
+          // session immediately instead of letting it accumulate there.
+          if (!explicitSession) {
+            this.sessions.delete(sessionKey);
+            await this.closeSession(acpSessionId);
+          }
+        }
+      } else {
+        mapping.lastUsed = Date.now();
+        const delta = flattenMessages(messages.slice(mapping.sentCount));
+        if (!delta.some((t) => t.trim().length > 0)) return; // nothing new to ask; avoid an empty prompt round trip
+        await this.applyEffortIfChanged(mapping.acpSessionId, catalogEntry, effort, signal);
+        mapping.sentCount = messages.length;
+        yield* this.pump(mapping.acpSessionId, delta.map((text) => ({ type: "text", text })), signal);
+      }
+    } finally {
+      this.inflight.delete(sessionKey);
+      if (explicitSession) this.evictSessions(sessionKey);
+    }
+  }
+
+  /** Close + drop least-recently-used named sessions over the cap. Never touches
+   *  the conversation in use or any session with an active turn. */
+  private evictSessions(keepKey: string): void {
+    if (this.sessions.size <= MAX_SESSIONS) return;
+    const candidates = [...this.sessions.entries()]
+      .filter(([key, m]) => key !== keepKey && !this.turns.has(m.acpSessionId))
+      .sort(([, a], [, b]) => a.lastUsed - b.lastUsed);
+    let excess = this.sessions.size - MAX_SESSIONS;
+    for (const [key, m] of candidates) {
+      if (excess <= 0) break;
+      excess--;
+      this.sessions.delete(key);
+      void this.closeSession(m.acpSessionId);
+    }
+  }
+
+  /**
+   * Dispatch one prompt and stream its notification chunks while generation is
+   * still running — the prompt promise is consumed concurrently, never awaited first.
+   */
+  private async *pump(acpSessionId: string, parts: Array<{ type: "text"; text: string }>, signal?: AbortSignal): AsyncGenerator<StreamChunk> {
+    const turn = this.beginTurn(acpSessionId);
+    const promptPromise = this.prompt(acpSessionId, parts, turn, signal).catch((err: any) => {
+      turn.error ??= err instanceof Error ? err : new Error(String(err));
+      this.settleTurn(turn);
+    });
+    try {
+      while (true) {
+        if (signal?.aborted) this.daemon.notify("session/cancel", { sessionId: acpSessionId });
+        const next = await this.nextChunk(turn);
+        if (next.done) {
+          if (turn.error) throw turn.error;
+          return;
+        }
+        yield next.value!;
+      }
+    } finally {
+      this.turns.delete(acpSessionId);
+      await promptPromise;
+    }
+  }
+
+  // ---- ACP session helpers -------------------------------------------------
+
+  private async createSession(modelId: string, entry: OpencodeModelInfo, effort: string | undefined, signal?: AbortSignal): Promise<string> {
+    const created = await this.daemon.request("session/new", { cwd: this.cwd(), mcpServers: [] }, signal);
+    const sessionId: string = created.sessionId;
+    await this.daemon.request("session/set_config_option", { sessionId, configId: "model", value: modelId }, signal).catch((err) => {
+      throw failure(`opencode-acp: failed to select model ${modelId}: ${err.message}`, "UNKNOWN_MODEL");
+    });
+    if (effort && entry.variants.includes(effort)) {
+      await this.daemon.request("session/set_config_option", { sessionId, configId: "effort", value: effort }, signal).catch(() => {});
+    }
+    return sessionId;
+  }
+
+  /** Re-apply the effort on a continuing session (it persists per ACP session, but is cheap to keep exact). */
+  private applyEffortIfChanged(sessionId: string, entry: OpencodeModelInfo, effort: string | undefined, signal?: AbortSignal): Promise<void> {
+    if (!effort || !entry.variants.includes(effort)) return Promise.resolve();
+    return this.daemon.request("session/set_config_option", { sessionId, configId: "effort", value: effort }, signal).then(() => undefined).catch(() => {});
+  }
+
+  private async closeSession(acpSessionId: string): Promise<void> {
+    this.turns.delete(acpSessionId);
+    try {
+      await this.daemon.request("session/close", { sessionId: acpSessionId });
+    } catch {}
+  }
+
+  /**
+   * Dispatch one prompt and pump its notifications into the turn queue;
+   * appends usage + terminal error mapping, then settles. Never throws.
+   */
+  private async prompt(acpSessionId: string, parts: Array<{ type: "text"; text: string }>, turn: SessionTurn, signal?: AbortSignal): Promise<void> {
+    if (parts.length === 0 || parts.every((p) => p.text.trim().length === 0)) {
+      throw failure("opencode-acp: nothing to send", "EMPTY_RESPONSE");
+    }
+    const abortForward = () => this.daemon.notify("session/cancel", { sessionId: acpSessionId });
+    signal?.addEventListener("abort", abortForward, { once: true });
+
+    let response: any;
+    try {
+      response = await this.daemon.request("session/prompt", { sessionId: acpSessionId, prompt: parts }, signal, PROMPT_TIMEOUT_MS);
+    } catch (err: any) {
+      signal?.removeEventListener("abort", abortForward);
+      turn.error ??= err instanceof Error ? err : new Error(String(err));
+      this.settleTurn(turn);
+      return;
+    }
+    signal?.removeEventListener("abort", abortForward);
+    turn.updatesDone = true;
+
+    const usage = response?.usage;
+    if (usage && (usage.outputTokens > 0 || usage.totalTokens > 0)) {
+      turn.chunks.push({
+        type: "usage",
+        usage: { inputTokens: usage.inputTokens ?? 0, outputTokens: usage.outputTokens ?? 0 },
+      });
+    }
+    switch (response?.stopReason) {
+      case "max_tokens":
+        turn.error = failure("opencode-acp: hit the model's output token limit", "MAX_TOKENS");
+        break;
+      case "refusal":
+        turn.error = failure("opencode-acp: the model refused the request", "CONTENT_FILTER");
+        break;
+      case "cancelled":
+        turn.error = failure("opencode-acp: generation cancelled", "ABORTED");
+        break;
+      case "end_turn":
+      default:
+        break;
+    }
+    this.settleTurn(turn);
+  }
+
+  // ---- notification -> chunk queue -----------------------------------------
+
+  private onNotification(n: AcpNotification): void {
+    if (n.method !== "session/update") return;
+    const update = n.params?.update;
+    const acpSessionId = n.params?.sessionId;
+    const turn = this.turns.get(acpSessionId);
+    if (!turn || turn.updatesDone) return;
+    switch (update?.sessionUpdate) {
+      case "agent_thought_chunk": {
+        const text = update.content?.text ?? "";
+        if (text) pushChunk(turn, { type: "block-start", index: REASONING_INDEX, blockType: "reasoning" }, { type: "reasoning-delta", index: REASONING_INDEX, text });
+        break;
+      }
+      case "agent_message_chunk": {
+        const text = update.content?.text ?? "";
+        if (text) pushChunk(turn, { type: "text-delta", index: TEXT_INDEX, text });
+        break;
+      }
+      default:
+        // tool_call / tool_call_update / usage_update / available_commands_update are ignored:
+        // tool execution happens inside opencode and its transcript stays clean.
+        return;
+    }
+    wake(turn);
+  }
+
+  private beginTurn(acpSessionId: string): SessionTurn {
+    const existing = this.turns.get(acpSessionId);
+    if (existing && !existing.finished) {
+      throw failure("opencode-acp: turn already in progress for this acp session", "TURN_IN_PROGRESS");
+    }
+    const turn: SessionTurn = { chunks: [], updatesDone: false, error: null, finished: false, openBlocks: new Set<number>(), waiters: [] };
+    this.turns.set(acpSessionId, turn);
+    return turn;
+  }
+
+  private async nextChunk(turn: SessionTurn): Promise<IteratorResult<StreamChunk>> {
+    for (;;) {
+      const chunk = turn.chunks.shift();
+      if (chunk) return { done: false, value: chunk };
+      if (turn.finished) return { done: true, value: undefined };
+      await new Promise<void>((resolve) => turn.waiters.push(resolve));
+    }
+  }
+
+  private settleTurn(turn: SessionTurn): void {
+    turn.finished = true;
+    wake(turn);
+  }
+}
+
+/** Emit a block-start once per block kind before its first delta of that kind. */
+function pushChunk(turn: SessionTurn, ...chunks: StreamChunk[]): void {
+  if (chunks.length >= 2 && chunks[0]!.type === "block-start" && chunks[1]!.type.endsWith("-delta")) {
+    const start = chunks[0] as Extract<StreamChunk, { type: "block-start" }>;
+    if (!turn.openBlocks.has(start.index)) {
+      turn.openBlocks.add(start.index);
+      turn.chunks.push(start);
+    }
+    turn.chunks.push(chunks[1]!);
+  } else {
+    turn.chunks.push(...chunks);
+  }
+}
+
+function capitalize(v: string): string {
+  return v.split(/[_-]/).map((part) => (part ? part.charAt(0).toUpperCase() + part.slice(1) : part)).join(" ");
+}
+
+// ---- harness message flattening ---------------------------------------------
+
+function blockText(content: any): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.filter((b: any) => b.type === "text").map((b: any) => b.text ?? "").join("");
+  return "";
+}
+
+function flattenOne(message: any): string | null {
+  const role = message.role;
+  if (role === "system") {
+    const t = blockText(message.content);
+    return t ? `[system]\n${t}` : null;
+  }
+  if (role === "assistant") {
+    const segments: string[] = [];
+    for (const block of message.content ?? []) {
+      if (block.type === "text" && block.text) segments.push(block.text);
+      else if (block.type === "tool-call") segments.push(`[called tool ${block.name}]`);
+    }
+    return segments.length > 0 ? `[assistant]\n${segments.join("\n")}` : null;
+  }
+  if (role === "user") {
+    const segments: string[] = [];
+    for (const block of message.content ?? []) {
+      if (block.type === "text" && block.text) segments.push(block.text);
+      else if (block.type === "tool-result") segments.push(`[tool result]\n${blockText(block.content)}`);
+    }
+    return segments.length > 0 ? segments.join("\n") : null;
+  }
+  return null;
+}
+
+function flattenMessages(messages: any[]): string[] {
+  const out: string[] = [];
+  for (const m of messages) {
+    const text = flattenOne(m);
+    if (text && text.trim()) out.push(text);
+  }
+  return out;
+}
+
+function flattenAll(system: any, messages: any[]): Array<{ type: "text"; text: string }> {
+  const all: string[] = [];
+  const sys = system !== undefined ? flattenOne({ role: "system", content: typeof system === "string" ? [{ type: "text", text: system }] : system }) : null;
+  if (sys) all.push(sys);
+  all.push(...flattenMessages(messages));
+  return all.map((text) => ({ type: "text" as const, text }));
+}

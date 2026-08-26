@@ -1,0 +1,9 @@
+# dsh-opencode-acp: simulated provider routed through the opencode CLI's ACP server
+# Pick "opencode-acp/<model>" in the DSH model picker; thinking levels come from
+# opencode variants. /opencode-refresh restarts the daemon and reloads models.
+
+- insert:
+    - id: opencode-acp-adapter
+      name: "@pananfly/dsh-opencode-acp"
+      config:
+        bin: !!js process.env.OPENCODE_BIN ?? ""
