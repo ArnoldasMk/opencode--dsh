@@ -1,6 +1,6 @@
 {
   "name": "@pananfly/dsh-opencode-acp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DSH LLM adapter that routes a simulated opencode-acp provider through the opencode CLI's ACP server (persistent process, streamed thinking, effort levels)",
   "type": "module",
   "main": "dist/index.js",

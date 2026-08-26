@@ -111,7 +111,7 @@ export class OpencodeAcpAdapter {
     }));
   }
 
-  async resolveModel(_provider: string, model: string) {
+  async resolveModel(_provider: string, model: string, _signal?: AbortSignal) {
     const entry = this.catalog().find((m) => m.id === model);
     if (!entry) throw failure(`opencode-acp: unknown model "${model}" (run /opencode-refresh after installing new models)`, "UNKNOWN_MODEL");
     const efforts = entry.reasoning ? entry.variants : [];
@@ -127,6 +127,17 @@ export class OpencodeAcpAdapter {
           efforts: efforts.map((v) => ({ id: v, name: capitalize(v) })),
         },
       } : {}),
+    };
+  }
+
+  /**
+   * Bind exact-model metadata and dispatch to one adapter generation
+   * (dsh-llm >=0.1.1-rc.2 calls this instead of resolveModel+stream directly).
+   */
+  async prepareCall(provider: string, model: string, signal?: AbortSignal) {
+    return {
+      model: await this.resolveModel(provider, model, signal),
+      stream: (options: any) => this.stream(options),
     };
   }
 
