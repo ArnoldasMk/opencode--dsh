@@ -11,12 +11,14 @@ import type { OpencodeModelInfo } from "./models.js";
  */
 
 export const PROVIDER_ID = "opencode-acp";
+export const TOOL_BRIDGE_NAME = "opencode_tool";
 
 /** Open-block chunk protocol: the harness BlockAssembler closes open blocks at finish. */
 export type StreamChunk =
-  | { type: "block-start"; index: number; blockType: "reasoning" | "text" }
+  | { type: "block-start"; index: number; blockType: "reasoning" | "text" | "tool-call" }
   | { type: "text-delta"; index: number; text: string }
   | { type: "reasoning-delta"; index: number; text: string }
+  | { type: "tool-call-delta"; index: number; id: string; name?: string; argumentsDelta: string }
   | { type: "usage"; usage: { inputTokens: number; outputTokens: number } };
 
 const REASONING_INDEX = 0;
@@ -33,6 +35,25 @@ interface SessionMapping {
   sentCount: number;
   /** last stream() hit, used by LRU eviction */
   lastUsed: number;
+  /** Final OpenCode text held for the DSH continuation step after bridge tool calls. */
+  pendingFollowUp?: string;
+}
+
+interface AcpToolCapture {
+  callId: string;
+  name: string;
+  title: string;
+  kind: string;
+  status: string;
+  rawInput: unknown;
+  content: unknown;
+  rawOutput: unknown;
+}
+
+interface CapturedToolResult {
+  text: string;
+  isError: boolean;
+  concludeTurn: boolean;
 }
 
 interface SessionTurn {
@@ -44,6 +65,15 @@ interface SessionTurn {
   openBlocks: Set<number>;
   /** condition-variable waiters woken whenever chunks arrive or the turn settles */
   waiters: Array<() => void>;
+  /** ACP tool calls captured in first-seen order. */
+  toolOrder: string[];
+  tools: Map<string, AcpToolCapture>;
+  /** True once OpenCode has announced its first tool call in this turn. */
+  seenToolCall: boolean;
+  /** Text chunks received after the latest tool call, held for the final reply. */
+  deferredText: string;
+  /** Text emitted in the DSH continuation step after bridge tool execution. */
+  followUpText: string;
 }
 
 function wake(turn: SessionTurn): void {
@@ -64,6 +94,8 @@ export class OpencodeAcpAdapter {
   private turns = new Map<string, SessionTurn>();
   /** sessionKeys with a stream() currently running; enforces one turn per conversation */
   private inflight = new Set<string>();
+  /** Captured OpenCode results waiting for the DSH tool bridge to replay. */
+  private capturedTools = new Map<string, CapturedToolResult>();
   private offExit: () => void;
 
   constructor(opts: {
@@ -91,6 +123,7 @@ export class OpencodeAcpAdapter {
     this.offExit();
     this.sessions.clear();
     this.turns.clear();
+    this.capturedTools.clear();
   }
 
   providerInfo() {
@@ -100,6 +133,39 @@ export class OpencodeAcpAdapter {
   /** Optional harness hook: use default retry policy. */
   providerRetryPolicy() {
     return undefined;
+  }
+
+  /**
+   * OpenCode models advertise text-only inputModalities, so images are priced
+   * as their deterministic text placeholder with zero visual tokens.
+   */
+  imageRequestPricing(_provider: string, _model: string) {
+    return {
+      priceImages: (images: any[]) => {
+        if (!Array.isArray(images)) return [];
+        return images.map((entry: any) => {
+          const attachment = entry && entry.attachment !== undefined ? entry.attachment : entry;
+          return { visualTokens: 0, text: textOnlyImageText(attachment) };
+        });
+      },
+    };
+  }
+
+  /** Match the default LlmAdapter.imageRequestTarget() projection. */
+  imageRequestTarget(_provider: string, _model: string, image: any) {
+    return {
+      width: image.width,
+      height: image.height,
+      maxImageBytes: image.bytes,
+      imageTargetBytes: image.bytes,
+    };
+  }
+
+  /** Consume one captured OpenCode result for the DSH tool bridge. */
+  takeCapturedTool(callId: string): CapturedToolResult | undefined {
+    const captured = this.capturedTools.get(callId);
+    if (captured !== undefined) this.capturedTools.delete(callId);
+    return captured;
   }
 
   listModels() {
@@ -148,10 +214,6 @@ export class OpencodeAcpAdapter {
     const effort: string | undefined = options.reasoningEffort;
     const signal: AbortSignal | undefined = options.signal;
 
-    await this.daemon.ensure();
-    const catalogEntry = this.catalog().find((m) => m.id === modelId);
-    if (!catalogEntry) throw failure(`opencode-acp: unknown model "${modelId}"`, "UNKNOWN_MODEL");
-
     const explicitSession = options.sessionId !== undefined;
     const sessionKey = explicitSession ? String(options.sessionId) : `anon-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     if (this.inflight.has(sessionKey)) {
@@ -159,6 +221,25 @@ export class OpencodeAcpAdapter {
     }
     this.inflight.add(sessionKey);
     try {
+      // The DSH agent loop continues one more step after our display-only
+      // bridge tool runs. Answer that step from OpenCode's buffered final
+      // text instead of sending the synthetic exchange back to OpenCode.
+      const followUpMapping = this.sessions.get(sessionKey);
+      if (followUpMapping && followUpMapping.pendingFollowUp !== undefined) {
+        const followUp = followUpMapping.pendingFollowUp;
+        followUpMapping.pendingFollowUp = undefined;
+        followUpMapping.lastUsed = Date.now();
+        followUpMapping.sentCount = messages.length;
+        if (followUp.length > 0) {
+          yield { type: "text-delta", index: TEXT_INDEX, text: followUp };
+        }
+        return;
+      }
+
+      await this.daemon.ensure();
+      const catalogEntry = this.catalog().find((m) => m.id === modelId);
+      if (!catalogEntry) throw failure(`opencode-acp: unknown model "${modelId}"`, "UNKNOWN_MODEL");
+
       let mapping = this.sessions.get(sessionKey);
 
       // Rebuild when the mapping is gone or history shrank/changed shape (regenerate/edit).
@@ -168,7 +249,7 @@ export class OpencodeAcpAdapter {
         mapping = { acpSessionId, sentCount: messages.length, lastUsed: Date.now() };
         this.sessions.set(sessionKey, mapping);
         try {
-          yield* this.pump(acpSessionId, flattenAll(options.system, messages), signal);
+          yield* this.pump(acpSessionId, flattenAll(options.system, messages), signal, mapping);
         } finally {
           // Anonymous mappings can never be hit again: release the daemon-side
           // session immediately instead of letting it accumulate there.
@@ -183,7 +264,7 @@ export class OpencodeAcpAdapter {
         if (!delta.some((t) => t.trim().length > 0)) return; // nothing new to ask; avoid an empty prompt round trip
         await this.applyEffortIfChanged(mapping.acpSessionId, catalogEntry, effort, signal);
         mapping.sentCount = messages.length;
-        yield* this.pump(mapping.acpSessionId, delta.map((text) => ({ type: "text", text })), signal);
+        yield* this.pump(mapping.acpSessionId, delta.map((text) => ({ type: "text", text })), signal, mapping);
       }
     } finally {
       this.inflight.delete(sessionKey);
@@ -211,7 +292,7 @@ export class OpencodeAcpAdapter {
    * Dispatch one prompt and stream its notification chunks while generation is
    * still running — the prompt promise is consumed concurrently, never awaited first.
    */
-  private async *pump(acpSessionId: string, parts: Array<{ type: "text"; text: string }>, signal?: AbortSignal): AsyncGenerator<StreamChunk> {
+  private async *pump(acpSessionId: string, parts: Array<{ type: "text"; text: string }>, signal: AbortSignal | undefined, mapping: SessionMapping): AsyncGenerator<StreamChunk> {
     const turn = this.beginTurn(acpSessionId);
     const promptPromise = this.prompt(acpSessionId, parts, turn, signal).catch((err: any) => {
       turn.error ??= err instanceof Error ? err : new Error(String(err));
@@ -223,6 +304,9 @@ export class OpencodeAcpAdapter {
         const next = await this.nextChunk(turn);
         if (next.done) {
           if (turn.error) throw turn.error;
+          if (turn.toolOrder.length > 0 && turn.followUpText.length > 0) {
+            mapping.pendingFollowUp = turn.followUpText;
+          }
           return;
         }
         yield next.value!;
@@ -304,6 +388,7 @@ export class OpencodeAcpAdapter {
       default:
         break;
     }
+    if (!turn.error) this.finalizeTurnTools(turn);
     this.settleTurn(turn);
   }
 
@@ -323,15 +408,103 @@ export class OpencodeAcpAdapter {
       }
       case "agent_message_chunk": {
         const text = update.content?.text ?? "";
-        if (text) pushChunk(turn, { type: "text-delta", index: TEXT_INDEX, text });
+        if (text) {
+          if (turn.seenToolCall) turn.deferredText += text;
+          else pushChunk(turn, { type: "text-delta", index: TEXT_INDEX, text });
+        }
+        break;
+      }
+      case "tool_call":
+      case "tool_call_update": {
+        this.recordToolUpdate(turn, update);
         break;
       }
       default:
-        // tool_call / tool_call_update / usage_update / available_commands_update are ignored:
-        // tool execution happens inside opencode and its transcript stays clean.
+        // usage_update / available_commands_update and other ACP metadata are ignored.
         return;
     }
     wake(turn);
+  }
+
+  private recordToolUpdate(turn: SessionTurn, update: any): void {
+    const callId = typeof update?.toolCallId === "string" ? update.toolCallId : "";
+    if (!callId) return;
+    let tool = turn.tools.get(callId);
+    if (tool === undefined) {
+      // Text between two OpenCode tools belongs before the tool-call blocks in
+      // this DSH step; text after the last tool is held for the follow-up step.
+      if (turn.seenToolCall && turn.deferredText.length > 0) {
+        turn.chunks.push({ type: "text-delta", index: TEXT_INDEX, text: turn.deferredText });
+        turn.deferredText = "";
+      }
+      tool = {
+        callId,
+        name: "",
+        title: "",
+        kind: "",
+        status: "pending",
+        rawInput: undefined,
+        content: undefined,
+        rawOutput: undefined,
+      };
+      turn.tools.set(callId, tool);
+      turn.toolOrder.push(callId);
+    }
+    if (typeof update.name === "string" && update.name) tool.name = update.name;
+    if (typeof update.title === "string" && update.title) tool.title = update.title;
+    if (typeof update.kind === "string" && update.kind) tool.kind = update.kind;
+    if (typeof update.status === "string" && update.status) tool.status = update.status;
+    if (update.rawInput !== undefined) {
+      if (update.rawInput !== null && typeof update.rawInput === "object" && !Array.isArray(update.rawInput)
+        && tool.rawInput !== null && typeof tool.rawInput === "object" && !Array.isArray(tool.rawInput)) {
+        tool.rawInput = { ...(tool.rawInput as Record<string, unknown>), ...(update.rawInput as Record<string, unknown>) };
+      } else {
+        tool.rawInput = update.rawInput;
+      }
+    }
+    if (update.rawOutput !== undefined) tool.rawOutput = update.rawOutput;
+    if (update.content !== undefined) tool.content = update.content;
+    turn.seenToolCall = true;
+  }
+
+  private finalizeTurnTools(turn: SessionTurn): void {
+    if (turn.toolOrder.length === 0) return;
+    const tools = turn.toolOrder
+      .map((callId) => turn.tools.get(callId))
+      .filter((tool): tool is AcpToolCapture => tool !== undefined);
+    if (tools.length === 0) return;
+
+    turn.followUpText = turn.deferredText.trim().length > 0 ? turn.deferredText : "";
+    const hasFollowUp = turn.followUpText.length > 0;
+    for (let i = 0; i < tools.length; i += 1) {
+      const tool = tools[i]!;
+      const callId = `opencode-${tool.callId}`;
+      const index = 2 + i;
+      turn.chunks.push({ type: "block-start", index, blockType: "tool-call" });
+      turn.chunks.push({
+        type: "tool-call-delta",
+        index,
+        id: callId,
+        name: TOOL_BRIDGE_NAME,
+        argumentsDelta: JSON.stringify(buildToolBridgeArgs(tool)),
+      });
+      const isError = acpToolIsError(tool);
+      const isLast = i === tools.length - 1;
+      this.rememberCapturedTool(callId, {
+        text: formatAcpToolOutput(tool),
+        isError,
+        concludeTurn: isLast && !hasFollowUp && !isError,
+      });
+    }
+  }
+
+  private rememberCapturedTool(callId: string, result: CapturedToolResult): void {
+    this.capturedTools.set(callId, result);
+    while (this.capturedTools.size > 1024) {
+      const oldest = this.capturedTools.keys().next().value;
+      if (oldest === undefined) break;
+      this.capturedTools.delete(oldest);
+    }
   }
 
   private beginTurn(acpSessionId: string): SessionTurn {
@@ -339,7 +512,19 @@ export class OpencodeAcpAdapter {
     if (existing && !existing.finished) {
       throw failure("opencode-acp: turn already in progress for this acp session", "TURN_IN_PROGRESS");
     }
-    const turn: SessionTurn = { chunks: [], updatesDone: false, error: null, finished: false, openBlocks: new Set<number>(), waiters: [] };
+    const turn: SessionTurn = {
+      chunks: [],
+      updatesDone: false,
+      error: null,
+      finished: false,
+      openBlocks: new Set<number>(),
+      waiters: [],
+      toolOrder: [],
+      tools: new Map(),
+      seenToolCall: false,
+      deferredText: "",
+      followUpText: "",
+    };
     this.turns.set(acpSessionId, turn);
     return turn;
   }
@@ -377,6 +562,108 @@ function capitalize(v: string): string {
   return v.split(/[_-]/).map((part) => (part ? part.charAt(0).toUpperCase() + part.slice(1) : part)).join(" ");
 }
 
+function textOnlyImageText(ref: any): string {
+  const id = ref && ref.attachmentId !== undefined ? String(ref.attachmentId) : "";
+  const digest = id.slice("sha256:".length, "sha256:".length + 8);
+  return `[image omitted because this model accepts text only; attachment sha256:${digest}]`;
+}
+
+function acpContentText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(acpContentText).join("");
+  if (value === undefined || value === null) return "";
+  if (typeof value === "object") {
+    const record = value as any;
+    if (record.type === "text" && typeof record.text === "string") return record.text;
+    if (record.type === "image") return "[image]";
+    if (record.type === "resource" || record.type === "resource_link") {
+      if (record.resource && typeof record.resource.text === "string") return record.resource.text;
+      return `[resource${record.uri !== undefined ? `: ${String(record.uri)}` : ""}]`;
+    }
+    try {
+      return JSON.stringify(record);
+    } catch {
+      return String(record);
+    }
+  }
+  return String(value);
+}
+
+function acpToolPieceText(piece: unknown): string {
+  if (piece === undefined || piece === null) return "";
+  if (typeof piece !== "object") return acpContentText(piece);
+  const record = piece as any;
+  switch (record.type) {
+    case "content":
+      return acpContentText(record.content);
+    case "diff": {
+      const path = typeof record.path === "string" ? record.path : "file";
+      const oldText = typeof record.oldText === "string" ? record.oldText : "";
+      const newText = typeof record.newText === "string" ? record.newText : "";
+      if (oldText || newText) {
+        return `${oldText ? `--- ${path}\n${oldText}\n` : ""}+++ ${path}\n${newText}`;
+      }
+      return `[diff: ${path}]`;
+    }
+    case "terminal":
+      return `[terminal: ${record.terminalId !== undefined ? String(record.terminalId) : ""}]`;
+    default:
+      return acpContentText(record);
+  }
+}
+
+function acpToolIsError(tool: AcpToolCapture): boolean {
+  const status = tool.status.toLowerCase();
+  if (status === "failed" || status === "error") return true;
+  const raw = tool.rawOutput;
+  if (raw && typeof raw === "object") {
+    const metadata = (raw as any).metadata;
+    if (metadata && typeof metadata === "object") {
+      const metadataStatus = typeof metadata.status === "string" ? metadata.status.toLowerCase() : "";
+      if (metadataStatus === "failed" || metadataStatus === "error") return true;
+    }
+  }
+  return false;
+}
+
+function formatAcpToolOutput(tool: AcpToolCapture): string {
+  let output = "";
+  if (Array.isArray(tool.content)) {
+    output = tool.content.map(acpToolPieceText).filter((part: string) => part.length > 0).join("\n");
+  } else if (tool.content !== undefined) {
+    output = acpContentText(tool.content);
+  }
+  if (!output && tool.rawOutput !== undefined) {
+    output = typeof tool.rawOutput === "string" ? tool.rawOutput : acpContentText(tool.rawOutput);
+  }
+  if (!output) output = acpToolIsError(tool) ? "OpenCode tool failed" : "OpenCode tool completed";
+  return output;
+}
+
+function summarizeToolInput(rawInput: unknown): string {
+  if (rawInput === undefined) return "";
+  let text = "";
+  try {
+    const json = JSON.stringify(rawInput);
+    text = typeof json === "string" ? json : String(rawInput);
+  } catch {
+    text = String(rawInput);
+  }
+  return text.length > 8000 ? `${text.slice(0, 8000)}…` : text;
+}
+
+function buildToolBridgeArgs(tool: AcpToolCapture): { description: string; tool: string; kind: string; input: string } {
+  const name = tool.name.trim() || "tool";
+  const title = tool.title.trim();
+  const description = title && title !== name ? `${name}: ${title}` : name;
+  return {
+    description,
+    tool: tool.name.trim(),
+    kind: tool.kind.trim(),
+    input: summarizeToolInput(tool.rawInput),
+  };
+}
+
 // ---- harness message flattening ---------------------------------------------
 
 function blockText(content: any): string {
@@ -392,8 +679,12 @@ function flattenOne(message: any): string | null {
     return t ? `[system]\n${t}` : null;
   }
   if (role === "assistant") {
+    const blocks: any[] = Array.isArray(message.content) ? message.content : [];
+    // The synthetic bridge step carries OpenCode's tool calls for DSH display;
+    // never replay that bridge exchange back to OpenCode as new history.
+    if (blocks.some((block) => block && block.type === "tool-call" && block.name === TOOL_BRIDGE_NAME)) return null;
     const segments: string[] = [];
-    for (const block of message.content ?? []) {
+    for (const block of blocks) {
       if (block.type === "text" && block.text) segments.push(block.text);
       else if (block.type === "tool-call") segments.push(`[called tool ${block.name}]`);
     }

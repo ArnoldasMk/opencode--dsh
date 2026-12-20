@@ -1,8 +1,14 @@
 # @pananfly/dsh-opencode-acp
 
-> Repository: https://github.com/pananfly/dsh-opencode-acp · npm: `@pananfly/dsh-opencode-acp`
+> Upstream: https://github.com/pananfly/dsh-opencode-acp · Fork: https://github.com/ArnoldasMk/opencode--dsh
 
 [中文](./README.zh.md) | **English**
+
+## Fork changes (`ArnoldasMk/opencode--dsh`)
+
+- Added `imageRequestPricing()` and `imageRequestTarget()` to `OpencodeAcpAdapter` (text-only image placeholders, zero visual tokens, default target projection). This fixes `MODEL_SWITCH_COMPACTION_FAILED: ...adapter.imageRequestPricing is not a function` when DSH compacts before switching to an `opencode-acp` model.
+- ACP `tool_call` / `tool_call_update` notifications are now surfaced to DSH as `opencode_tool` tool rows, including arguments, status, output, and errors. OpenCode still executes the tools internally; the DSH tool is a display-only bridge and never re-runs them. Final OpenCode text is emitted in the follow-up DSH step after the tool rows.
+- Preserved OpenCode v2 runtime patches: plain-text model catalog parsing, ACP model metadata/effort probing, `opencode acp` invocation, and a 1-hour prompt timeout.
 
 DSH LLM adapter that registers a simulated provider **`opencode-acp`** and routes every call through a persistent `opencode acp` daemon (line-delimited JSON-RPC over stdio). Pick it in the DSH model picker like any other provider — full agent turns (opencode's own tools), streamed thinking, thinking-level selection.
 

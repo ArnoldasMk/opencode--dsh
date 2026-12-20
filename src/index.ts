@@ -4,11 +4,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { AcpConnection } from "./acp.js";
-import { OpencodeAcpAdapter, PROVIDER_ID } from "./adapter.js";
+import { OpencodeAcpAdapter, PROVIDER_ID, TOOL_BRIDGE_NAME } from "./adapter.js";
 import { parseVerboseModels, type OpencodeModelInfo } from "./models.js";
 
 export const name = "opencode-acp-adapter";
-export const inject = ["llm", "commands"];
+export const inject = ["llm", "commands", "tools"];
 
 /** Runtime configuration schema (the loader calls Config.validate(config)). */
 export const Config = z.object({
@@ -123,6 +123,41 @@ async function refreshModels(bin: string, daemon: AcpConnection, cwd: string): P
   throw lastError;
 }
 
+/** Display-only tool used to surface OpenCode's internal tool calls as DSH tool rows. */
+function createToolBridge(adapter: OpencodeAcpAdapter) {
+  return {
+    name: TOOL_BRIDGE_NAME,
+    description: "Internal OpenCode ACP bridge that replays a tool result already executed inside OpenCode. Do not call directly.",
+    parameters: {
+      type: "object",
+      properties: {
+        description: { type: "string", description: "Human-readable summary of the OpenCode tool call." },
+        tool: { type: "string" },
+        kind: { type: "string" },
+        input: { type: "string" },
+      },
+      required: ["description"],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: "string" },
+      render(_args: unknown, value: unknown) {
+        const text = typeof value === "string" ? value : JSON.stringify(value);
+        return [{ type: "text" as const, text: text ?? "" }];
+      },
+    },
+    async execute(_args: unknown, exec: any) {
+      const captured = adapter.takeCapturedTool(exec.callId);
+      if (captured === undefined) {
+        throw new Error("opencode_tool is an internal OpenCode ACP bridge and has no captured result for this call");
+      }
+      if (captured.isError) throw new Error(captured.text || "OpenCode tool failed");
+      if (captured.concludeTurn && typeof exec.concludeTurn === "function") exec.concludeTurn();
+      return captured.text;
+    },
+  };
+}
+
 /** Latest plugin instance runtime; stale command handlers delegate here instead of
  *  pinning a dead daemon of a previous instance in memory. */
 let activeRuntime: { refresh: () => Promise<string> } | null = null;
@@ -176,6 +211,7 @@ export function apply(ctx: any, config: any = {}) {
 
   const handle = ctx.llm.registerAdapter([PROVIDER_ID], resilientAdapter);
   replaceRegistration = handle.replace?.bind(handle);
+  ctx.tools.register(createToolBridge(adapter));
 
   const refresh = async (): Promise<string> => {
     await daemon.stop();
