@@ -113,7 +113,6 @@ async function refreshModels(bin: string, daemon: AcpConnection, cwd: string): P
       const enriched = await enrichModelsViaAcp(parsed, daemon, cwd);
       const keep = new Set([
         "opencode/deepseek-v4.1-flash-free",
-        "opencode-go/deepseek-v4.1-flash",
       ]);
       return enriched.filter((m) => keep.has(m.id));
     } catch (err) {
