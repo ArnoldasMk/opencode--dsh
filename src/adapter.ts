@@ -25,7 +25,7 @@ const TEXT_INDEX = 1;
 /** Max concurrently retained named sessions before LRU eviction kicks in. */
 const MAX_SESSIONS = 32;
 /** session/prompt can legitimately run for minutes; everything else uses the ACP default. */
-const PROMPT_TIMEOUT_MS = 600_000;
+const PROMPT_TIMEOUT_MS = 3_600_000;
 
 interface SessionMapping {
   acpSessionId: string;

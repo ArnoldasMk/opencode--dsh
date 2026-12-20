@@ -29,6 +29,19 @@ const HEADER = /^([a-z0-9][\w.-]*\/[\w.:-]+)\s*$/;
 
 /** Parse `opencode models --verbose` text into model descriptors. */
 export function parseVerboseModels(text: string): OpencodeModelInfo[] {
+  // OpenCode v2 plain-text catalog compatibility.
+  const plainIds = text.trim().split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (plainIds.length > 0 && plainIds.every((line) => /^[\w.-]+\/[\w./:-]+$/.test(line))) {
+    return [...new Set(plainIds)].map((id) => ({
+      id,
+      name: id,
+      reasoning: false,
+      variants: [],
+    }));
+  }
+
   const lines = text.split("\n");
   const models: OpencodeModelInfo[] = [];
   const seen = new Set<string>();

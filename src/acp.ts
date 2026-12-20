@@ -40,7 +40,7 @@ export class AcpConnection {
 
   constructor(opts: { bin: string; args?: string[]; cwd: string; log?: (level: "info" | "warn" | "error", msg: string) => void }) {
     this.bin = opts.bin;
-    this.args = opts.args ?? ["acp", "--port", "0"];
+    this.args = opts.args ?? ["acp"];
     this.cwd = opts.cwd;
     this.log = opts.log;
   }

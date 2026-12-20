@@ -26,7 +26,76 @@ function resolveBin(bin: string): string {
 
 const log = (level: "info" | "warn" | "error", msg: string) => console.log(`[${level}] ${msg}`);
 
-async function refreshModels(bin: string): Promise<OpencodeModelInfo[]> {
+async function enrichModelsViaAcp(models: OpencodeModelInfo[], daemon: AcpConnection, cwd: string): Promise<OpencodeModelInfo[]> {
+  if (!daemon || models.length === 0) return models;
+  let sid: string | null = null;
+  try {
+    await daemon.ensure();
+    const created: any = await daemon.request("session/new", { cwd, mcpServers: [] });
+    sid = created?.sessionId ?? null;
+    if (!sid) return models;
+    const firstOpts: any[] = Array.isArray(created.configOptions) ? created.configOptions : [];
+    const modelOpt = firstOpts.find((o) => o && o.id === "model");
+    if (!modelOpt || !Array.isArray(modelOpt.options)) return models;
+    const byId = new Map(models.map((m) => [m.id, m]));
+    for (const opt of modelOpt.options) {
+      const id = String(opt?.value ?? "");
+      if (!id) continue;
+      let entry = byId.get(id);
+      if (!entry) {
+        entry = { id, name: opt.name ?? id, reasoning: false, variants: [] };
+        byId.set(id, entry);
+        models.push(entry);
+      } else if (opt.name) {
+        entry.name = String(opt.name);
+      }
+    }
+    const nameCounts = new Map<string, number>();
+    for (const m of models) nameCounts.set(m.name, (nameCounts.get(m.name) ?? 0) + 1);
+    for (const m of models) {
+      if ((nameCounts.get(m.name) ?? 0) > 1) {
+        const shortId = m.id.includes("/") ? m.id.slice(m.id.indexOf("/") + 1) : m.id;
+        m.name = `${m.name} (${shortId.replace(/^deepseek-v4-/, "")})`;
+      }
+    }
+    for (const opt of modelOpt.options) {
+      const id = String(opt?.value ?? "");
+      const entry = byId.get(id);
+      if (!entry) continue;
+      let opts: any[] = firstOpts;
+      if (id !== modelOpt.currentValue) {
+        try {
+          const changed: any = await daemon.request("session/set_config_option", {
+            sessionId: sid,
+            configId: "model",
+            value: id,
+          });
+          opts = Array.isArray(changed?.configOptions) ? changed.configOptions : firstOpts;
+        } catch {
+          continue;
+        }
+      }
+      const effort = opts.find((o) => o && o.id === "effort");
+      const vals = Array.isArray(effort?.options)
+        ? effort.options.map((o: any) => String(o.value)).filter((v: string) => v && v !== "default")
+        : [];
+      if (vals.length > 0) {
+        entry.variants = vals;
+        entry.reasoning = true;
+      }
+    }
+    try { await daemon.request("session/close", { sessionId: sid }); } catch {}
+    sid = null;
+    return models;
+  } catch (err: any) {
+    log("warn", `[dsh-opencode-acp] ACP model metadata probe failed: ${String(err?.message ?? err)}`);
+    return models;
+  } finally {
+    if (sid) try { await daemon.request("session/close", { sessionId: sid }); } catch {}
+  }
+}
+
+async function refreshModels(bin: string, daemon: AcpConnection, cwd: string): Promise<OpencodeModelInfo[]> {
   // opencode shares one SQLite db across every running instance (TUI, desktop,
   // our daemon); a concurrent writer briefly locks it — retry through the noise.
   let lastError: unknown;
@@ -34,14 +103,19 @@ async function refreshModels(bin: string): Promise<OpencodeModelInfo[]> {
     if (attempt > 0) await new Promise((r) => setTimeout(r, attempt * 1500));
     try {
       const text = await new Promise<string>((resolve, reject) => {
-        execFile(bin, ["models", "--verbose"], { timeout: 30000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+        execFile(bin, ["models"], { timeout: 30000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
           if (err) reject(new Error(`opencode models failed: ${String(err)} ${stderr.slice(0, 400)}`));
           else resolve(stdout);
         });
       });
       const parsed = parseVerboseModels(text);
-      if (parsed.length === 0) throw new Error("opencode models --verbose returned no active models");
-      return parsed;
+      if (parsed.length === 0) throw new Error("opencode models returned no active models");
+      const enriched = await enrichModelsViaAcp(parsed, daemon, cwd);
+      const keep = new Set([
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode-go/deepseek-v4.1-flash",
+      ]);
+      return enriched.filter((m) => keep.has(m.id));
     } catch (err) {
       lastError = err;
     }
@@ -57,7 +131,7 @@ export function apply(ctx: any, config: any = {}) {
   const bin = resolveBin(config?.bin ?? "");
   const daemon = new AcpConnection({
     bin,
-    args: ["acp", "--port", "0"],
+    args: ["acp"],
     cwd: process.env.OPENCODE_ACP_CWD ?? process.cwd(),
     log,
   });
@@ -76,7 +150,7 @@ export function apply(ctx: any, config: any = {}) {
   let replaceRegistration: ((routes: string[]) => void) | null = null;
 
   const loadCatalog = async (): Promise<number> => {
-    const count = await refreshModels(bin).then((parsed) => {
+    const count = await refreshModels(bin, daemon, process.env.OPENCODE_ACP_CWD ?? process.cwd()).then((parsed) => {
       models = parsed;
       log("info", `[dsh-opencode-acp] catalog refreshed: ${parsed.length} models (${parsed.filter((m) => m.variants.length > 0).length} with effort levels)`);
       return parsed.length;
